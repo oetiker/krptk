@@ -140,6 +140,9 @@ small stores keep the simple fully-replicated behavior.
   a small sync-status indicator, the flow for adding a passkey or saving a phrase
   (offered once there is data worth keeping, not on first start), and a list of
   linked devices with a way to remove them, since every app needs all three.
+  Pending removals of a recovery slot and pending account deletions are shown
+  prominently on every device, with a way to cancel them using the phrase or a
+  passkey ([rules](DESIGN.md#who-may-remove-what)).
 - **Explicit allowlist, never "sync everything"**: apps name the prefixes,
   stores and tables to replicate, so caches and derived data don't burn user
   quota.

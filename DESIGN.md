@@ -184,8 +184,9 @@ fresh ephemeral key and `wrapPub`, then HKDF bound to the `slotId`.
 - **New device**: the phrase or passkey yields the `slotId`; the client fetches
   that slot, unwraps the master key, and enrolls its own `device` slot with a
   request signed by the slot's login key.
-- **Replacing the phrase**: any linked device can create a new phrase slot and
-  delete the old one. Nothing is re-encrypted.
+- **Replacing the phrase**: any linked device can create a new phrase slot. The
+  old one ends at once or after a waiting period, see
+  [who may remove what](#who-may-remove-what). Nothing is re-encrypted.
 - **Removing a device**: delete its slot, which ends its login and revokes its
   tokens at once, then rotate the master key. Data the device has already
   downloaded cannot be recalled.
@@ -195,7 +196,46 @@ fresh ephemeral key and `wrapPub`, then HKDF bound to the `slotId`.
   conditional on the current `keyringVersion`.
 - **A leaked phrase**: remove its slot and any linked device the user does not
   recognize, then rotate. Whoever used the phrase may have read everything up to
-  that point.
+  that point. Removing it at once takes another recovery slot, which is why the
+  SDK recommends having both a passkey and a phrase.
+
+### Who may remove what
+
+A stolen unlocked phone must not be able to lock its owner out, and an owner who
+lost the phrase must be able to replace it. To the server both look the same: a
+linked device asks to remove a recovery slot. Time tells them apart, so `phrase`
+and `passkey` slots (**recovery slots**) outrank `device` slots:
+
+| Action | Authorized by a device only | Authorized by a recovery slot |
+|---|---|---|
+| Remove a device | at once | at once |
+| Remove a recovery slot | after 7 days | at once |
+| Delete the account | after 7 days | at once |
+
+- **During the waiting period** the slot keeps working and every linked device
+  shows a warning. Any recovery slot with full rights can cancel the request. A
+  device cannot, or a thief could block the owner's requests.
+- **A new recovery slot is on probation for 7 days.** It opens the data from the
+  start, but until then it has only the rights of a device. Otherwise a stolen
+  phone could add its own phrase and outrank the owner.
+- **Removing a device also undoes what it started**: its pending requests and any
+  recovery slot it added that is still on probation. The server therefore records
+  for every slot when it was added and by which slot.
+- **Rotation cannot drop a slot.** The server rejects a new keyring request that
+  leaves out a recovery slot whose removal is not authorized.
+- **Rotation cannot silently break a slot.** A faulty or hostile device could wrap
+  garbage for the phrase, and the server cannot tell. So the server keeps the
+  previous wrapped key and keyring for each recovery slot until that slot has
+  opened the new one and confirmed it with its login key. If the new one does not
+  open, the client uses the kept copy, writes a new keyring with a higher version,
+  and the devices upload their local copies of records nobody can read any more.
+- The operator has no function to shorten a waiting period.
+
+**What this does not solve.** Until it is removed, a stolen unlocked phone can read
+what the app can read, and change or delete records. If its passcode is known too,
+the thief may be able to use its passkey. A leaked phrase gives full control of the
+account. Without any recovery slot, whichever device acts first wins, which is one
+more reason to ask users for one early.
 
 **The remaining downside**: lose every slot and the data is gone. The operator
 cannot reset anything. The aim of the slots is to make that rare.
@@ -375,7 +415,10 @@ POST   /v1/register                      {appId, deviceSlot, keyring, pow, devSi
 POST   /v1/auth/challenge                → {nonce}
 POST   /v1/auth/token                    {slotId, signature} → {token, ttl}
 
-GET    /v1/slots/{slotId}                → slot (no login; rate limited)
+GET    /v1/slots/{slotId}                → slot, kept previous copy (no login; rate limited)
+POST   /v1/slots/{slotId}/confirm        {g}  (signed by that slot: "I can open this")
+DELETE /v1/slots/{slotId}                (signed) → done | {effectiveAt}
+DELETE /v1/slots/{slotId}/removal        (signed by a recovery slot; cancels a pending removal)
 GET    /v1/keyring                       → keyring, slots
 PUT    /v1/keyring                       If-Version: N  {keyring, slots}  (atomic; rotation too)
 
@@ -388,7 +431,8 @@ GET    /v1/events                        SSE change notifications
 
 GET    /v1/account                       → usage, quota, entitlements, notices
 POST   /v1/account/billing-session       (signed) → PSP portal/checkout URL
-DELETE /v1/account                       (signed; full erasure)
+DELETE /v1/account                       (signed; full erasure) → done | {effectiveAt}
+DELETE /v1/account/deletion              (signed by a recovery slot; cancels a pending deletion)
 ```
 
 The token determines account and app, so neither appears in the path.
@@ -830,6 +874,7 @@ admin screen — can wait, because adding it later costs the same.
 |---|---|
 | One account, master key and origin per app | Splitting a shared identity later means new keys and a re-upload for everyone |
 | Random master key with typed, public-key unlock slots | If the phrase *is* the key, it can never be replaced or revoked |
+| When and by which slot a slot was added | Rank and probation depend on it, and it cannot be reconstructed |
 | Key generation in every wrap and meta block | Without it, a record cannot say which master key it needs, and rotation is impossible |
 | Account id independent of any key | An id derived from a key pins that key forever |
 | Wrapped random content keys | Sharing and key rotation are impossible if content keys derive from a fixed key |
@@ -861,11 +906,11 @@ ergonomics only become clear once a second device syncs.
   and devices, the two-device limit with parking and replacement, PoW
   registration, and the cleartext guard (format check, entropy check, opaque
   key ids, no-render response headers); `krptk admin` CLI; SDK with WebCrypto
-  key handling, `device` and `phrase` slots, outbox, and the `localStorage` +
-  `idb-keyval` adapters; Helm chart and scratch image. One of your PWAs runs
-  on it for real, on an origin of its own. Passkey PRF is tested on real
-  iPhones and Android phones, and encryption speed is measured there. Licence
-  files are in place.
+  key handling, `device` and `phrase` slots with the removal rules and waiting
+  periods, outbox, and the `localStorage` + `idb-keyval` adapters; Helm chart
+  and scratch image. One of your PWAs runs on it for real, on an origin of its
+  own. Passkey PRF is tested on real iPhones and Android phones, and
+  encryption speed is measured there. Licence files are in place.
 - **Milestone 2 — operable and pleasant.** Change feed + SSE, chunking,
   `passkey` slots where the tests allow, device list and removal,
   service-worker background sync, Dexie adapter, recovery-phrase and
@@ -924,12 +969,9 @@ others do the same.
 3. **One upgrade for all apps?** Per-app upgrades are simple and keep accounts
    unlinkable, but someone using five krptk apps would pay five times. Anonymous
    vouchers could solve that; are they worth the effort?
-4. **Passkey support and slot removal.** Passkey PRF support still varies between
+4. **Passkey support.** Passkey PRF support still varies between
    browsers and passkey providers; milestone 1 tests decide how prominently
-   `passkey` slots are offered. Also open: **which slot may remove which other
-   slot**. If any device can remove everything, a stolen unlocked phone can lock
-   its owner out. If removal needs the phrase, someone who lost it cannot
-   replace it.
+   `passkey` slots are offered.
 5. **Which adapters first**, and does any app need the cache adapter early?
    Depends on what your existing PWAs actually use — worth listing them before
    milestone 1. The format supports the cache adapter either way.
