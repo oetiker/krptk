@@ -1,5 +1,7 @@
 # krptk client SDK
 
+*Licence: MIT or Apache-2.0, see [licences](DESIGN.md#licences).*
+
 Supporting document to [DESIGN.md](DESIGN.md). The design document covers the
 SDK's *positioning* — a background replicator for the storage a PWA already
 uses, adopted in a few lines. This document covers how that is built.
@@ -128,10 +130,13 @@ small stores keep the simple fully-replicated behavior.
 - **Padding**: values and names are padded to fixed steps before encryption, to
   blur the sizes the server sees. The steps are an SDK setting.
 - **Status model** exposed for UI: `synced | pending | offline | conflict |
-  quota-exceeded | read-only | partial | not-linked | not-recoverable`, plus any operator
+  quota-exceeded | read-only | partial | not-linked | not-recoverable | device-limit`, plus any operator
   `notices` from `/v1/account` — the only channel to users, since the server
   stores no addresses. `read-only` covers a lapsed paid entitlement;
-  `not-recoverable` means the account has only a `device` slot so far. Ships with
+  `not-recoverable` means the account has only a `device` slot so far;
+  `device-limit` means this device needs a place, and the SDK offers to replace
+  another device or lift the limit
+  ([rules](DESIGN.md#rules-for-the-device-limit)). Local use never stops. Ships with
   a small sync-status indicator, the flow for adding a passkey or saving a phrase
   (offered once there is data worth keeping, not on first start), and a list of
   linked devices with a way to remove them, since every app needs all three.

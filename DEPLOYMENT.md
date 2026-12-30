@@ -69,7 +69,8 @@ Consequences worth planning for rather than discovering:
 
 ## Durability
 
-"Permanent" is a durability claim, not just a policy one:
+The [service terms](DESIGN.md#service-terms) promise best effort. Losing data that
+was accepted is still the worst failure a store can have, so:
 
 - WAL mode with `synchronous=FULL`.
 - BLAKE3 checksums verified on read and by the scheduled scrub, which also
@@ -115,8 +116,7 @@ snapscheduler for something small that just does PVC snapshots. The chart ships
 a `VolumeSnapshotClass` reference and optional schedule manifests but
 reimplements none of it.
 
-**The gaps snapshots don't close**, and they matter for a store whose promise is
-*permanent*:
+**The gaps snapshots don't close**, and they matter for a store people rely on:
 
 - **RBD snapshots live in the same Ceph cluster.** They protect against
   accidental deletion, a bad upgrade or operator error — not against loss of
@@ -172,7 +172,7 @@ deployment stays "one binary, one config file".
   timestamps only), quota overrides, freeze / unfreeze, delete with
   confirmation. With anonymous users there is nothing else to search by — no
   names, no emails, by design.
-- **Apps**: register `appId`s, their developer contact, their origins (each
+- **Apps**: review self-registered `appId`s, their plan, developer contact, their origins (each
   origin belongs to one app only; also used for CORS), and
   **pools** (total bytes, account count, creation rate) with live consumption
   against each — plus the per-app kill switch (freeze registrations, freeze

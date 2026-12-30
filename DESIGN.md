@@ -15,8 +15,8 @@ they are ranked in this order:
 2. **Low liability for the operator, and lawful data handling.**
    The operator holds no keys to user content and no contact details in the
    data plane, and can act on notice.
-3. **A path to charging** — app owners for their pool, end users for their
-   own space — without redesigning anything.
+3. **A path to charging** — app builders for all their users, end users for more
+   devices — without redesigning anything.
 
 Objective 3 is new to this draft and it is not merely additive: it forces
 usage metering and entitlement-based quota into v1, and it settles the
@@ -355,7 +355,8 @@ ordinary conflict.
 and cannot tell that a server is showing it an old state, and no device can tell
 that a record it has never seen is being withheld. If krptk servers are ever run
 by third parties, a signed summary of the whole account is the next step; it can
-be added as one more record.
+be added as one more record. Since the server is published under the AGPL, this is
+likely to happen, so it is planned for milestone 3.
 
 ### Conflicts
 
@@ -445,8 +446,8 @@ catching broken or careless apps early:
 
 Enforcement is a per-app flag (`require_encrypted`, **on by default**).
 
-**What remains visible to the operator**: record counts, padded sizes, and the
-times of writes and logins. For an app used daily, those times show when someone
+**What remains visible to the operator**: record counts, padded sizes, the number
+of devices, and the times of writes and logins. For an app used daily, those times show when someone
 uses it. The transparency note says so.
 
 **The server must also never render what it stores.** Every blob response is
@@ -505,36 +506,36 @@ in case a specific app ever needs it.
 Charging changes this, which is why it belongs here rather than in a legal
 appendix. Two arrangements, and they are not the same paperwork:
 
-- **App owner pays** (the primary model). The app developer is the data
-  **controller**; krptk is their **processor**. This needs one processing
-  agreement per app owner, a sub-processor disclosure (hosting, payment
-  provider), and data subject requests arriving through the developer, who is
-  the one with a user relationship. Liability is contractual and bounded, and
-  the number of controller relationships equals the number of developers you
-  have contracts with.
-- **End user pays krptk directly** (per-app opt-in). krptk becomes a
-  controller for that billing and account relationship, even while remaining a
-  blind store for the content. That means an information notice to the user, a
-  direct data subject request path, and consumer contract terms.
+- **App owner pays.** The app developer is the data **controller**; krptk is
+  their **processor**. This needs a processing agreement per app owner, a
+  sub-processor disclosure (hosting, payment provider), and data subject requests
+  arriving through the developer, who is the one with a user relationship.
+  Liability is contractual and bounded.
+- **End user pays krptk directly** (per-app opt-in). krptk becomes a controller
+  for that billing and account relationship, even while remaining a blind store
+  for the content. That means an information notice to the user, a direct data
+  subject request path, and consumer contract terms.
 
-Recommendation: **make app-owner billing primary and end-user billing an
-app-level opt-in.** It keeps controller relationships at "people I have
-contracts with" rather than "the anonymous public", which is the single
-largest lever on objective 2 that objective 3 touches.
+Both exist, see [who can lift which limit](#limits-and-who-can-lift-them). End-user billing
+stays an app-level opt-in and can be left out entirely if the legal review finds
+the consumer obligations out of proportion.
 
 The **app operator agreement** (short, plain) is the human half of the
 technical controls: developers present terms to their users, name an abuse
 contact, and respond when something is forwarded. With anonymous end users,
 this is what actually distributes responsibility.
 
-## Trust model: vetted apps, anonymous users
+## Trust model: registered builders, anonymous users
 
-- **Apps are vetted.** Their developers are people you know; registering an
-  `appId` is a deliberate act by the operator.
-- **Users are the public.** Anyone who opens a friend's PWA can create an
-  account, anonymously by design. You will never know who they are.
+- **Builders are registered, but not known personally.** They sign up
+  themselves, which means a verified contact address, accepting the app operator
+  agreement, and proving control of the app's origin with a file under
+  `/.well-known/`. New apps start with a small pool that grows with age and
+  normal use, so a throwaway app is worth little.
+- **Users are the public.** Anyone who opens such an app can create an account,
+  anonymously by design. You will never know who they are.
 
-So **invite codes gate apps, not users**. The awkward part is that **a PWA
+So **registration gates apps, not users**. The awkward part is that **a PWA
 holds no secrets**: anything embedded in a client-side app is public the moment
 it ships, so no app can authenticate its users to the server in a way a
 stranger couldn't replay. That is a constraint to design around, not a flaw to
@@ -543,16 +544,14 @@ fix, and the answer is to make the **app the unit of accountability**:
 - Each app has a **pool** — total bytes, total accounts, account-creation
   rate. Users draw from their app's pool, so an abused or unexpectedly viral
   app has a blast radius of one pool and the operator has one conversation
-  with one person they know.
+  with one builder.
 - Every account records **which app registered it, and when**, so an abuse
   report resolves to an app and an app resolves to a named developer.
 - Each app has a **kill switch**: freeze registrations, freeze writes, or
   freeze the whole namespace, independently of other apps.
 
-The alternative — hand each friend the Helm chart and let them run their own
-instance — is no longer open if the operator intends to charge for storage.
-You cannot bill for bytes you don't hold. Objective 3 settles this: **the
-operator hosts.**
+Anyone may run their own krptk under the [server's licence](#licences). The hosted
+service is what the operator charges for.
 
 ## What remains
 
@@ -580,25 +579,52 @@ Nothing here needs to be built for v1. Two things need to be *true* in v1, or
 introducing a paid tier later means guessing at history and migrating policy
 scattered through the codebase.
 
-## Two customers
+## Limits, and who can lift them
 
-- **App owners** buy a pool: bytes and accounts for their app's users. A small
-  number of billing relationships with people you know, no consumer checkout,
-  and the party who actually benefits from their users having space. This is
-  the natural first revenue and the preferred posture (see
-  [who is responsible for what](#who-is-responsible-for-what)).
-- **End users** buy their own quota. Many small relationships, consumer
-  checkout inside a PWA that holds no secrets, and a heavier
-  data-protection posture. Enabled per app, not globally.
+krptk is for apps that keep **personal data for one person**. Apps whose users
+share data with each other are out of scope until sharing exists.
 
-Both are the same mechanism underneath.
+The free tier of the hosted service allows **two active devices per account** and
+**50 active users per app**, plus a storage cap that text-based apps hardly ever
+reach. The device limit can be lifted by either party: the user for their own
+account in that app, or the builder for all their users. A builder can switch user
+payments off for their app. If a builder gives up an app, its users can keep their
+sync by paying themselves.
+
+All limits live in configuration, never in code. Without the two-device limit there
+is still an abuse cap of about ten active devices.
+
+An **active user** is an account with at least one successful sync in the calendar
+month. Because anonymous sign-ups can inflate that number, exceeding a plan is
+never billed automatically: the builder is notified, and after a grace period
+*new* accounts are refused. Existing users are never cut off for it.
+
+### Rules for the device limit
+
+The limit must never stand between users and their own data.
+
+- Only `device` slots count. `phrase` and `passkey` slots never do, and the SDK
+  always offers them, paid or not.
+- A device counts while it has logged in within the last 30 days. After that it
+  no longer occupies a place. Reinstalled apps leave dead devices behind, and a
+  browser and an installed app on the same phone can count as two.
+- A new device can **always** take the place of an existing one, free of charge.
+  The replaced device is *parked*: it gets no tokens, but keeps its local data
+  and unsynced edits. A parked device can return after seven days, or at once if
+  a place is free, so two places cannot serve three devices in turns.
+- Parking is not removal. It leaves the master key alone. A lost or stolen device
+  has to be [removed](#life-cycle), and the SDK must make that difference clear.
+- The server enforces the limit when it issues a token and answers
+  `device-limit` with the list of active devices. The SDK shows the choices:
+  replace a device, or lift the limit.
 
 ## Entitlements, not customers
 
 The server stores entitlements. It does not store customers.
 
 ```
-entitlement: (subject, bytes, records, expires_at, source_ref)
+entitlement: (subject, limits, expires_at, source_ref)
+  limits      = any of bytes, records, devices, active accounts
   subject     = accountId | appId
   source_ref  = opaque payment-provider reference — no name, no email, no address
 ```
@@ -613,16 +639,16 @@ device's login key — so even the "manage my subscription" path needs no stored
 identifier.
 
 The boring-snapshot property therefore survives paid accounts: a leaked
-database yields opaque user ids and byte counts, not customers.
+database yields opaque account ids and byte counts, not customers.
 
 **Be honest about what this does and doesn't hide.** A payment is a link
 between a person and an `accountId`. It exists — at the provider, not in krptk.
 The transparency note must say that plainly rather than claiming the operator
 knows nothing about anyone once money changes hands.
 
-**End-user payment is per app**, because accounts are. Someone using three apps
-would have three subscriptions, which is one more reason to prefer app owners as
-the paying party.
+**End-user payment is per app**, because accounts are. One upgrade covering all
+krptk apps would let the operator link a person's accounts, unless it uses
+anonymous vouchers. That is an [open question](#open-questions).
 
 **Payment is never authentication and never key recovery.** This is the same
 rule that governed email enrollment, generalized. A paying customer who loses
@@ -632,40 +658,71 @@ path would be an authentication backdoor with a receipt attached.
 
 ## What must be true in v1
 
-**Usage metering, because it cannot be reconstructed.** Billing on storage
-means billing on bytes over time, and today's row cannot tell you last month's
-peak. So v1 samples usage per `(user, app)` and per app pool on a schedule and
-keeps a rolled-up history — daily peak and mean bytes, record counts, request
-counts — retained around 13 months. Metadata-only, cheap, and the difference
-between introducing a paid tier and guessing at one. The billing unit should
-be **GB-month per subject**, because that is what the meter records.
+**Usage metering, because it cannot be reconstructed.** Billing on active users
+means counting them from the start. So v1 samples usage on a schedule and keeps a
+rolled-up history for around 13 months:
+
+- per app: **active accounts per month**, new accounts, daily peak and mean bytes
+- per account: bytes, record count, request count, **number of active devices**
+
+It is metadata only, and cheap. For the device rules the server also keeps the
+last login day (not the time) per device slot.
 
 **Quota as a computed entitlement, never a constant.**
 
 ```
-effective_quota(user, app) = free_tier
-                           + Σ active entitlements(user)
-                           + Σ allocation from app pool
-                           + operator override
+effective(limit, account) = free_tier(limit)
+                          + Σ active entitlements(account)
+                          + allocation from the app's plan
+                          + operator override
+
+limit ∈ { bytes, records, active devices }       # per account
+      ∪ { bytes, active accounts, creation rate } # per app
 ```
 
 If v1 hardcodes tier numbers, every later tier is a migration of policy
 through the codebase. This is a data-model decision, so it is in the
 [freeze table](#what-must-be-right-now).
 
-**A stated lapse behavior, because there is no way to warn anyone.**
-"Permanent until the user deletes it" cannot silently mean "permanent while
-someone keeps paying". On lapse the account goes **read-only, not deleted**:
-writes are refused, reads and export keep working indefinitely, and an in-app
-notice explains it. Deleting the paid-for data of someone you cannot contact
-is precisely the thing to avoid; storage is cheap and the reputational cost is
-not. If cost ever forces deletion, it needs a long, announced, in-app-notified
-path — and that policy belongs in the terms from day one rather than being
-invented under pressure.
+**A stated lapse behavior, because there is no way to warn anyone.** When payment
+ends, the free limits apply again. **Nothing is deleted**:
+
+- Devices above the limit are parked; the two used most recently stay active.
+- Above the storage limit the account is **read-only**: writes are refused, reads
+  and export keep working, and an in-app notice explains it.
+- When a builder's plan ends, their app gets a grace period first. After that the
+  free limits apply to the app, and its users can upgrade their own accounts.
 
 **Nothing in the crypto format changes.** Checkout links and webhooks touch no
 record header, no key name, no chunk layout. That is exactly why billing can
 be deferred safely — as long as metering and entitlements exist.
+
+## Service terms
+
+The service is offered **as is**. The terms say what that means in plain words:
+
+> Best effort, no guaranteed availability. Your app keeps working on your device
+> if krptk is down. You can export your data at any time. If we shut the service
+> down, we give at least six months' notice in the app.
+
+The design does not call storage "permanent" anywhere users can read it. The
+operator's promise is limited to: no deletion for non-payment, no deletion
+without notice.
+
+**Support is a paid product for builders, not part of the service.**
+
+| Who | Gets |
+|---|---|
+| End users | No support, not even paid. Nobody can restore a lost phrase, and questions about an app belong to its builder |
+| Builders without a contract | Documentation, the AI guide, public issue tracker, no promised response |
+| Builders with a support contract | Response times and direct contact |
+
+**What "as is" does not cover**, and what therefore needs a working process from
+the first paying customer: cancellations, refunds and wrong charges (mostly
+through the payment provider), abuse reports, data protection requests, and
+notifying builders of security incidents. Swiss law does not allow excluding
+liability for intent or gross negligence, and consumers may have mandatory rights
+on top, for example in the EU. The legal review has to confirm the wording.
 
 ## What payment replaces
 
@@ -681,8 +738,8 @@ Layered, cheapest first, and mostly structural:
 
 1. **No public reads of records.** Nothing can be linked to or served anonymously, so
    "free file host" abuse is impossible rather than forbidden.
-2. **App gating.** The operator registers `appId`s; unknown app or wrong
-   origin is rejected. An origin check is not a boundary against non-browser
+2. **App gating.** Builders register `appId`s and prove control of the origin;
+   unknown app or wrong origin is rejected. An origin check is not a boundary against non-browser
    clients, but it stops drive-by use by strangers' apps.
 3. **Registration is open but expensive** — proof of work (a few seconds of
    client CPU, invisible in onboarding, unpleasant at scale), per-IP and
@@ -703,10 +760,10 @@ Layered, cheapest first, and mostly structural:
 **Expiry.** Anonymous signup produces junk: accounts created by a curious
 visitor who never stored anything. So **empty accounts** (registered, never
 stored a record) expire after ~30 days — no data is lost by definition, and
-this absorbs most of the noise. **Accounts with data are permanent**: with no
+this absorbs most of the noise. **Accounts with data do not expire**: with no
 address on file there is no way to warn anyone, and a policy you cannot
-announce is not a policy you should have. Paid accounts that lapse go
-read-only, as above.
+announce is not a policy you should have. Accounts whose payment lapses are kept,
+as above.
 
 ---
 
@@ -745,6 +802,19 @@ one volume** so snapshots are atomic across both. One binary with subcommands
 build, `FROM scratch` image. Deployment, durability and backup detail in
 [DEPLOYMENT.md](DEPLOYMENT.md).
 
+## Licences
+
+| Part | Licence | Why |
+|---|---|---|
+| Server, admin UI, operator CLI (`krptk-server`) | AGPL-3.0 | Whoever offers a modified server must publish the changes. Users can see what runs, and could carry on if the operator stops |
+| SDK, format specification, `krptk-format`, `krptk-crypto`, `krptk-client`, AI guide | MIT or Apache-2.0 | They become part of other people's apps. Under the AGPL, builders would probably have to publish their own apps under it, and many would not use krptk |
+
+Consequences:
+
+- Self-hosters can set any limits they like, so limits are configuration of the
+  hosted service and no attempt is made to protect them in code.
+- Each directory carries its own licence file from the first line of code.
+
 ## What must be right now
 
 The distinction that matters is **format versus code**. Anything touching the
@@ -770,7 +840,7 @@ admin screen — can wait, because adding it later costs the same.
 | Chunking layout and chunk index as nonce | Determines whether range reads and the cache adapter are possible at all |
 | Change feed returning key id + version + size + encrypted meta | The client's index and authenticated deletions are built from this; adding fields is fine, changing semantics is not |
 | Tombstones, store epoch and cursor semantics | Convergence rules can't change under live clients |
-| **Usage metering and its retention** | Byte-hours cannot be reconstructed after the fact; a paid tier needs history that starts before the tier does |
+| **Usage metering and its retention, including active accounts and devices** | None of it can be reconstructed after the fact; a paid tier needs history that starts before the tier does |
 | **Quota as a computed entitlement** | Hardcoded tiers scatter policy through the code and make every later tier a migration |
 | One volume holding database + blobs | A snapshot-atomicity requirement, not a preference |
 
@@ -786,27 +856,33 @@ ergonomics only become clear once a second device syncs.
 
 - **Milestone 1 — format frozen, thin vertical slice.** `krptk-format` and
   `krptk-crypto` complete with test vectors, including slots and rotation;
-  server with register / auth / slots / KV / CAS / batch, store epoch, per-app pools, entitlement-computed quota, usage metering, PoW
-  registration, and the cleartext guard (format check, entropy
-  check, opaque key ids, no-render response headers); `krptk admin` CLI; SDK
-  with WebCrypto key handling, `device` and `phrase` slots, outbox, and the `localStorage` + `idb-keyval`
-  adapters; Helm chart and scratch image. One of your PWAs runs on it for
-  real, on an origin of its own. Passkey PRF is tested on real iPhones and
-  Android phones, and encryption speed is measured there.
+  server with register / auth / slots / KV / CAS / batch, store epoch, per-app
+  pools, entitlement-computed quota, usage metering including active accounts
+  and devices, the two-device limit with parking and replacement, PoW
+  registration, and the cleartext guard (format check, entropy check, opaque
+  key ids, no-render response headers); `krptk admin` CLI; SDK with WebCrypto
+  key handling, `device` and `phrase` slots, outbox, and the `localStorage` +
+  `idb-keyval` adapters; Helm chart and scratch image. One of your PWAs runs
+  on it for real, on an origin of its own. Passkey PRF is tested on real
+  iPhones and Android phones, and encryption speed is measured there. Licence
+  files are in place.
 - **Milestone 2 — operable and pleasant.** Change feed + SSE, chunking,
   `passkey` slots where the tests allow, device list and removal,
   service-worker background sync, Dexie adapter, recovery-phrase and
   sync-status UI kit, management UI including the abuse workflow (notice
   intake, freeze, purge, audit) and usage/entitlement screens, `quiesce` and
   scheduled scrub, snapshot/restore runbook, logical backup/restore,
-  transparency note.
+  transparency note, service terms. Self-service sign-up for builders with
+  origin check, and the AI integration guide.
 - **Milestone 3 — billing, and what the format anticipates.** Payment provider
   integration (checkout, webhooks, entitlements, billing portal sessions,
-  lapse-to-read-only), app operator agreements; cache adapter with local
-  index; user-to-user sharing by rewrapping content keys (off by default, per
-  app, with its own liability review since it turns storage into
-  distribution); QR device linking; OPFS file sync; TOTP for operators; and
-  only if a real install demands it, the Postgres + S3 multi-replica backend.
+  lapse behavior) for builder plans and user upgrades, app operator
+  agreements; signed account summary for servers run by third parties; cache
+  adapter with local index; user-to-user sharing by rewrapping content keys
+  (off by default, per app, with its own liability review since it turns
+  storage into distribution); QR device linking; OPFS file sync; TOTP for
+  operators; and only if a real install demands it, the Postgres + S3
+  multi-replica backend.
 
 Pulling a milestone-3 item forward is work, not redesign. That is the point of
 freezing the format first.
@@ -831,10 +907,11 @@ use** — and can bill for it.
 ## Open questions
 
 Ordered by how much they block. The earlier "host the public or ship each
-friend an instance?" question is closed by objective 3: the operator hosts.
+friend an instance?" question is closed: the operator hosts, and the AGPL lets
+others do the same.
 
 1. **Legal review, once, before strangers' data lands.** The users are the
-   general public, and the operator intends to take money. The cleartext
+   general public, and the operator intends to take money from builders and consumers. The cleartext
    guard, the takedown flow, the app operator agreement and the
    transparency note are the design's answer to exposure, but the specifics
    want a lawyer: Swiss hosting-provider duties, expected retention, what an
@@ -842,14 +919,11 @@ friend an instance?" question is closed by objective 3: the operator hosts.
    operator is the controller** in each billing arrangement (see
    [who is responsible for what](#who-is-responsible-for-what)). Blocks
    milestone 1 shipping publicly, not milestone 1.
-2. **Free-tier and entitlement numbers.** What does a free account get, how
-   much does a paid GB-month cost, and what does an app pool cost? Too tight
-   annoys real users on day one; too loose makes Sybil accounts worth
-   creating. Needs numbers, not principles — but only the *free* number blocks
-   milestone 1.
-3. **Is app-owner billing enough?** If yes, end-user checkout, consumer terms
-   and the second controller relationship never need to exist. This is a
-   product decision that removes real complexity if it goes the easy way.
+2. **Free limits.** Are two devices, 50 active users and the storage cap right for
+   real apps? Only the free limits block milestone 1.
+3. **One upgrade for all apps?** Per-app upgrades are simple and keep accounts
+   unlinkable, but someone using five krptk apps would pay five times. Anonymous
+   vouchers could solve that; are they worth the effort?
 4. **Passkey support and slot removal.** Passkey PRF support still varies between
    browsers and passkey providers; milestone 1 tests decide how prominently
    `passkey` slots are offered. Also open: **which slot may remove which other
