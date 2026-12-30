@@ -1,6 +1,6 @@
 # krptk — encrypted per-user storage for PWAs
 
-*Design draft, 2026-07-26*
+*Design draft, 2026-12-30*
 
 krptk gives a PWA a place to keep per-user data that survives the browser —
 cleared site data, a new device, a lost phone — without the app growing a
@@ -13,8 +13,8 @@ they are ranked in this order:
 1. **Encrypted per-user storage that a PWA can adopt in a few lines.**
    The data is unreadable to the server; adoption cost is near zero.
 2. **Low liability for the operator, and lawful data handling.**
-   The operator is never in possession of readable user content, holds no
-   personal data in the data plane, and can act on notice.
+   The operator holds no keys to user content and no contact details in the
+   data plane, and can act on notice.
 3. **A path to charging** — app owners for their pool, end users for their
    own space — without redesigning anything.
 
@@ -59,8 +59,10 @@ Keeping the server ignorant does three jobs at once:
 - Operator liability drops: the operator *cannot* read user data, so there is
   little worth stealing on the box (objective 2).
 - The largest abuse vector disappears structurally: there are **no public,
-  unauthenticated reads**. Data is fetchable only by the identity that wrote
-  it, so the service is useless as a malware CDN, piracy host or image dump.
+  unauthenticated reads of user data**. Records are fetchable only by the
+  account that wrote them, so the service is useless as a malware CDN, piracy
+  host or image dump. (The one unauthenticated read is a small, fixed-size
+  [unlock slot](#unlock-slots), which carries no app data.)
 
 ## The positioning: not another storage API
 
@@ -98,148 +100,297 @@ allows. Details in [SDK.md](SDK.md).
 
 ## Identity and keys
 
-No emails, no passwords, no server-side password database.
+No emails, no passwords, no server-side password database — and **no identity
+shared between apps**. Every app has its own account, its own master key and
+its own devices for each user.
 
-- A user's identity **is** an Ed25519 keypair, generated in the browser on
-  first use and kept in IndexedDB.
-- Everything derives from one root secret, presented as a **12-word recovery
-  phrase** (BIP39 wordlist):
+### One account per app, one origin per app
 
-  ```
-  seed        = bip39(phrase)
-  identityKey = HKDF(seed, "krptk/v1/identity")          # Ed25519, one per user
-  appKey(app) = HKDF(seed, "krptk/v1/app/" + appId)      # symmetric, one per app
-  ```
+A PWA can only be isolated from another PWA if nothing it holds opens the other
+one. A phrase shared between apps cannot provide that, since every app the user
+types it into could derive all the keys. So an account belongs to exactly one
+app, and the server cannot link one person's accounts in two apps by their ids.
 
-- Blobs are encrypted with **AES-256-GCM under a random per-write content
-  key**, wrapped by the app key:
+The browser's own boundary is the origin (scheme, host, port), not the path.
+Therefore **every app MUST be served from an origin of its own**, e.g.
+`notes.example.org` and `quiz.example.org`, never `example.org/notes` and
+`example.org/quiz`. Registering an `appId` binds it to its origins, and an
+origin belongs to at most one `appId`.
 
-  ```
-  contentKey = random 256 bits                   # fresh on every write
-  wrapped    = AES-KW(HKDF(appKey, "krptk/v1/wrap"), contentKey)
-  ciphertext = AES-256-GCM(contentKey, nonce = 0, plaintext, aad = header)
-  record     = header ‖ wrapped ‖ ciphertext
-  ```
+Choose the origin before attaching krptk: browser storage does not follow an
+app to a new origin, and passkeys are bound to the domain too. An app that has
+to move needs an export and import step for its existing users.
 
-  A fresh key per write means the nonce never repeats under a given key, so it
-  can be a constant — the AES-GCM nonce-reuse footgun disappears. The header
-  (format version, algorithm ids, key name, record version, chunk info) is
-  authenticated as AAD, so ciphertext cannot be replayed under a different key
-  or rolled back to an older version.
+### Master key and keyring
 
-- The server only ever sees the **public** identity key, and identifies a user
-  as `userId = base58(sha256(pubkey))`.
+```
+masterKey[g] = random 256 bits           # per account; g = key generation, from 1
+nameKey      = random 256 bits           # per account; never rotated
 
-**Why wrapping rather than deriving the key from the key name** — the one
-decision that must be right on day one. Deriving `HKDF(appKey, name)` is
-simpler but welds every record to the app key forever: sharing one record
-would mean handing over the app key, and rotating the app key would mean
+wrapKey[g]   = HKDF(masterKey[g], "krptk/v1/wrap")
+metaKey[g]   = HKDF(masterKey[g], "krptk/v1/meta")
+ringKey[g]   = HKDF(masterKey[g], "krptk/v1/keyring")
+
+keyring      = AES-256-GCM(ringKey[g], random nonce,
+                 { keyringVersion, nameKey, masterKey[1..g-1], slot list })
+```
+
+The master key is random, not derived from anything the user knows. That is
+what makes every way of unlocking it replaceable. The keyring is one small
+encrypted record that carries older master keys, the name key and the
+authenticated list of slots.
+
+### Unlock slots
+
+As with LUKS key slots, the current master key is stored several times on the
+server, each copy wrapped for a different way of unlocking it:
+
+| Slot type | Secret comes from | Purpose |
+|---|---|---|
+| `device` | X25519 and Ed25519 keypairs generated non-extractable in the browser | Everyday use; one per linked device |
+| `phrase` | 12-word phrase, 128 random bits (BIP39 wordlist) | Recovery |
+| `passkey` | WebAuthn PRF output | New device or recovery without typing |
+
+```
+slotSecret → HKDF "krptk/v1/slot/id"     → slotId           # unguessable, 256 bits
+           → HKDF "krptk/v1/slot/wrap"   → X25519 keypair   # receives the master key
+           → HKDF "krptk/v1/slot/login"  → Ed25519 keypair  # signs logins
+
+slot = { slotId, type, g, wrapPub, loginPub, ephemeralPub, wrappedMasterKey }
+```
+
+Device slots skip the derivation: random `slotId`, keypairs generated directly.
+The master key is wrapped with AES-KW under a key derived by X25519 between a
+fresh ephemeral key and `wrapPub`, then HKDF bound to the `slotId`.
+
+- **Slots are public-key based so that rotation works.** A device replacing the
+  master key can re-wrap it for the phrase and passkey slots without the user
+  having to produce the phrase or the passkey.
+- **The slot list is authenticated.** A device wraps a new master key only for
+  slots listed in the keyring, never for a slot the server merely presents.
+- **Slots require high-entropy secrets.** There is no slot type for a
+  user-chosen password, because a copy of the database would allow offline
+  guessing.
+- **Slot type is an open enumeration.** Unknown types are preserved and ignored,
+  so new types can be added without a migration.
+
+### Life cycle
+
+- **First use**: the app creates the account with a single `device` slot. The
+  user sees nothing.
+- **Not recoverable yet**: until a second slot exists, the SDK reports the
+  account as `not-recoverable`, and the app says so plainly. Once there is data
+  worth keeping, it asks the user to add a passkey or save a phrase.
+- **New device**: the phrase or passkey yields the `slotId`; the client fetches
+  that slot, unwraps the master key, and enrolls its own `device` slot with a
+  request signed by the slot's login key.
+- **Replacing the phrase**: any linked device can create a new phrase slot and
+  delete the old one. Nothing is re-encrypted.
+- **Removing a device**: delete its slot, which ends its login and revokes its
+  tokens at once, then rotate the master key. Data the device has already
+  downloaded cannot be recalled.
+- **Rotation**: create `masterKey[g+1]`, write a new keyring, re-wrap for the
+  remaining slots. New writes use `g+1`; older records stay readable through
+  the keyring and need no re-encryption. The three steps are one atomic request,
+  conditional on the current `keyringVersion`.
+- **A leaked phrase**: remove its slot and any linked device the user does not
+  recognize, then rotate. Whoever used the phrase may have read everything up to
+  that point.
+
+**The remaining downside**: lose every slot and the data is gone. The operator
+cannot reset anything. The aim of the slots is to make that rare.
+
+### Records
+
+```
+keyId      = HMAC-SHA256(nameKey, name)          # what the server sees as the key
+
+contentKey = random 256 bits                     # fresh on every write
+header     = { formatVersion, algorithmIds, keyId, version, chunkIndex, chunkCount }
+ciphertext = AES-256-GCM(contentKey, nonce = chunkIndex, padded value, aad = header)
+wrap       = { g, AES-KW(wrapKey[g], contentKey) }
+
+meta       = { g, nonce, AES-256-GCM(metaKey[g], random nonce,
+                 { name, deleted }, aad = { formatVersion, keyId, version }) }
+```
+
+- A fresh content key per write means the nonce never repeats under a given key.
+  Chunks of one value share its content key, so the **chunk index is the
+  nonce**. The constant-nonce shortcut is valid only for single-chunk values.
+- The header is authenticated, so ciphertext cannot be moved to another key,
+  version or chunk position, and a value cannot be truncated unnoticed.
+- `wrap` is outside the authenticated header, so it can be replaced without
+  touching the content.
+- `meta` travels in the change feed. It gives clients the readable name, and it
+  authenticates deletions: a deletion is a `meta` block with `deleted` set and a
+  higher version. Clients ignore deletion markers that do not verify.
+- `nameKey` survives rotation, because changing it would rename every record. A
+  removed device can still compute key ids, but can no longer log in to use them.
+- Values and names are padded before encryption. The padding steps are SDK
+  policy; the length field that makes them possible is part of the format.
+
+**Why wrapping rather than deriving the content key from the key name** —
+deriving is simpler but welds every record to one key forever: sharing one
+record would mean handing over that key, and rotating it would mean
 re-encrypting every byte the user owns. With a wrapped content key, sharing is
-rewrapping one small key to a recipient's public key, and rotation rewraps
-headers without touching content. Same cost today; the difference between v2
-features being additive and being a migration.
-
-**Per-app isolation for free**: each app gets its own derived key, so one
-compromised PWA can only decrypt its own namespace even though all apps share
-one identity and one server account.
-
-**New device / recovery**: type the 12 words → same keys → same data. That is
-the whole story, and it is why "permanent" is honest — the operator cannot
-reset a phrase, but also cannot lose one. QR device-linking (seed transferred
-over an ephemeral encrypted channel) can come later.
-
-**The downside**: lose the phrase and the browser profile → the data is gone.
-The SDK ships a "save your recovery phrase" onboarding flow because every app
-needs one.
+rewrapping one small key to a recipient's public key, and rotation leaves
+content alone. Same cost today; the difference between v2 features being
+additive and being a migration.
 
 ## Crypto: WebCrypto in the browser, Rust natively
 
 The browser data path uses **WebCrypto (`SubtleCrypto`)**, not crypto compiled
 to WASM, for one dominant reason and two supporting ones:
 
-1. **Non-extractable keys.** A derived `CryptoKey` marked non-extractable can
-   be used but never read — and `CryptoKey` objects are structured-cloneable,
-   so they can be stored in IndexedDB directly. Key material never exists as
-   JS-reachable bytes, so an XSS bug in a PWA cannot exfiltrate the user's
-   keys. With WASM the key sits in linear memory, a `Uint8Array` away from any
-   script on the page.
+1. **Non-extractable keys.** A `CryptoKey` marked non-extractable can be used but
+   not read, and `CryptoKey` objects are structured-cloneable, so they can be
+   stored in IndexedDB directly. This is defense in depth, not a boundary: a
+   script running in the app's origin can still use the handles and read the
+   app's local data. With WASM the key would sit in linear memory permanently.
 2. **Speed** — AES-GCM through native AES-NI code, roughly an order of
    magnitude faster than a WASM stream cipher on large blobs, off the JS heap.
 3. **Bundle size** — zero bytes for the primitives.
 
-Everything needed is available: `HKDF`, `PBKDF2`+SHA-512 for the BIP39 seed
-step, `AES-GCM`, `AES-KW`, `X25519` for rewrapping to another user, `Ed25519`
-for identity signatures. The chain is designed so raw key bytes never persist:
-the seed imports as non-extractable HKDF material, app keys derive
-non-extractable, and `unwrapKey` yields a non-extractable content key.
+Everything needed is available: `HKDF`, `HMAC`, `AES-GCM`, `AES-KW`, `X25519`
+for slots and later for sharing, `Ed25519` for logins.
 
-Two accepted costs:
+Three accepted costs:
 
 - **XChaCha20-Poly1305 is out** — WebCrypto doesn't offer it. AES-GCM with a
   fresh per-write key is equally sound and neutralizes the short-nonce
   weakness.
-- **The recovery phrase becomes show-once.** A seed never persisted in
-  extractable form cannot be re-displayed. Default to show-once with a solid
-  onboarding flow; offer PIN-protected re-display as an SDK option.
+- **Some raw key bytes exist briefly.** WebCrypto cannot derive an Ed25519 or
+  X25519 key, or further HKDF input, directly from HKDF. Those steps go through
+  `deriveBits` and an import. Creating, linking or rotating slots likewise needs
+  the raw master key for a moment. The SDK confines this to one small module,
+  overwrites the buffers afterwards, and never persists raw key bytes. In
+  everyday use only non-extractable handles are loaded.
+- **The recovery phrase is shown once.** It is not stored, so it cannot be
+  displayed again. That is harmless, since any linked device can issue a new one.
 
-Per-call WebCrypto overhead makes thousands of tiny records overhead-bound
-rather than cipher-bound; the SDK batches small records into one encrypted
-blob, which it wants to do for request counts and quota anyway.
+Each record is encrypted on its own. In Node on a desktop machine, encrypting
+10,000 records of 300 bytes, each with a fresh wrapped key, took about 0.2 s.
+Phones will be slower and must be measured in milestone 1. Requests, not
+encryption, are what needs [batching](#batch-writes).
 
 ## Auth flow
 
 Signed challenge, then a cheap bearer token for the hot path:
 
 1. `POST /v1/auth/challenge` → random nonce.
-2. Client signs `nonce ‖ serverOrigin` with the identity key,
-   `POST /v1/auth/token` → short-lived (≈1 h) opaque bearer token.
+2. Client signs `nonce ‖ serverOrigin ‖ appId ‖ slotId` with the slot's login
+   key, `POST /v1/auth/token` → short-lived (≈1 h) opaque bearer token.
 3. Data requests carry `Authorization: Bearer …`; the SDK refreshes
    transparently.
 
 Binding the server origin into the signature stops a hostile server replaying
-a login against another krptk instance.
+a login against another krptk instance. A token is valid for one account, one
+app and one device, and is revoked when that device's slot is removed. Tokens
+obtained through a `phrase` or `passkey` slot can only read the keyring and
+manage slots; data access needs a `device` slot.
+
+The account id is random and assigned at registration. It is not derived from a
+key, so that every key can be replaced.
+
+`GET /v1/slots/{slotId}` works without a login, because a new device needs the
+slot before it can log in. Slot ids are unguessable, the response has a small
+fixed maximum size, unknown ids return a uniform `404`, and the endpoint is rate
+limited per address.
 
 ## Data model and sync
 
 The primitive is a **versioned KV store with compare-and-swap and a change
 feed** — deliberately *not* a sync engine, so the server stays generic:
 
-- Namespace `user / app / key`, where key names are **required to be opaque
-  fixed-length hashes**, hashed per path segment so prefix queries still work
-  (see [the cleartext invariant](#the-invariant-no-cleartext-ever)).
-- Every record has a monotonically increasing per-`(user,app)` **revision**.
-- Writes are CAS: `PUT … If-Version: N` returns `409` if another device wrote
-  in between. The client reads, merges, retries.
+- Namespace `account / keyId`, where the account belongs to one app and key ids
+  are **required to be opaque fixed-length values** (a keyed hash of the whole
+  name). The server sees no names, no folders and no hierarchy.
+- Every record has a **`version`**, chosen by the client and authenticated in
+  the header and the meta block. The server separately assigns each accepted
+  write a **`seq`**, increasing per account, which only orders the change feed.
+- Writes are CAS: `PUT … If-Version: N` returns `409` if the stored version is
+  not `N`. The new version must be higher than `N`; the server checks this
+  against the header. The client reads, merges, retries.
 - `GET /kv?since=<cursor>` returns everything changed after a cursor — the
-  pull half of sync — and returns key, version and size without values, which
-  is what lets a client hold a full index of a dataset it hasn't downloaded.
-  An SSE endpoint pushes "something changed" pokes.
-- Deletes write tombstones (kept ~30 days) so offline devices converge.
+  pull half of sync — with key id, version, size and the encrypted meta block,
+  but not the value. That lets a client hold a full, readable index of a dataset
+  it hasn't downloaded. An SSE endpoint pushes "something changed" pokes.
+- Deletes write authenticated tombstones, kept ~30 days, so offline devices
+  converge.
+
+### Batch writes
+
+`POST /batch` carries many writes in one request. **Batching applies to the
+request, never to the stored record**: every item keeps its own encryption,
+version and `If-Version` check, and gets its own result. A batch is not a
+transaction; some items can succeed while others return a conflict. Two devices
+editing different records never conflict with each other.
+
+### Freshness and restores
+
+Encryption proves who wrote a record, not that it is the latest one. Two rules
+cover that:
+
+- **Clients remember.** A device stores the highest version it has seen per
+  record and for the keyring, and never replaces it with a lower one. A lower
+  version is reported, not applied.
+- **The server announces restores.** The server has a random **store epoch**,
+  which every feed response carries and every cursor contains. Restoring a
+  backup changes the epoch.
+
+What a device does when its cursor is refused (`410` with a reason):
+
+| Reason | Meaning | Records the device has synced before, but which are missing on the server |
+|---|---|---|
+| `epoch-changed` | The server was restored from a backup | Upload them again. Also upload records where the device has the higher version |
+| `cursor-expired` | The device was offline for longer than tombstones are kept | Delete them locally |
+
+Both start with a full comparison against the change feed. Local edits that were
+never synced are kept and uploaded in either case. If both reasons apply,
+`epoch-changed` wins: a deleted record may then come back, which is better than
+losing one. Two devices uploading the same version with different content is an
+ordinary conflict.
+
+**What this does not cover**: a device linked for the first time has no memory
+and cannot tell that a server is showing it an old state, and no device can tell
+that a record it has never seen is being withheld. If krptk servers are ever run
+by third parties, a signed summary of the whole account is the next step; it can
+be added as one more record.
+
+### Conflicts
 
 Merging is the app's problem by design, and a solved one: store a **Yjs or
 Automerge document per record** and merging on CAS conflict is conflict-free;
-last-write-wins per key is fine for simple cases. The SDK offers both; the
-server knows about neither.
+last-write-wins per record is fine for simple cases. The SDK offers both; the
+server knows about neither. With last-write-wins, the SDK keeps the losing
+version locally for a while and tells the app, so no edit disappears silently.
 
 Blob size is capped (default 4 MB); larger values are chunked client-side.
 
 ## API sketch
 
 ```
-POST   /v1/register                      {pubkey, appId, pow, devSig?}
+POST   /v1/register                      {appId, deviceSlot, keyring, pow, devSig?} → {accountId}
 POST   /v1/auth/challenge                → {nonce}
-POST   /v1/auth/token                    {pubkey, signature} → {token, ttl}
+POST   /v1/auth/token                    {slotId, signature} → {token, ttl}
 
-GET    /v1/apps/{app}/kv/{key}           → blob, ETag: <version>
-PUT    /v1/apps/{app}/kv/{key}           If-Version: N   (CAS; 409 on conflict)
-DELETE /v1/apps/{app}/kv/{key}           If-Version: N
-GET    /v1/apps/{app}/kv?since=<cursor>  → change list (keys, versions, sizes)
-GET    /v1/apps/{app}/events             SSE change notifications
+GET    /v1/slots/{slotId}                → slot (no login; rate limited)
+GET    /v1/keyring                       → keyring, slots
+PUT    /v1/keyring                       If-Version: N  {keyring, slots}  (atomic; rotation too)
+
+GET    /v1/kv/{keyId}                    → blob, ETag: <version>
+PUT    /v1/kv/{keyId}                    If-Version: N   (CAS; 409 on conflict)
+DELETE /v1/kv/{keyId}                    If-Version: N   {meta}
+POST   /v1/batch                         [{op, keyId, ifVersion, …}] → [result per item]
+GET    /v1/kv?since=<cursor>             → change list (key ids, versions, sizes, meta), epoch
+GET    /v1/events                        SSE change notifications
 
 GET    /v1/account                       → usage, quota, entitlements, notices
 POST   /v1/account/billing-session       (signed) → PSP portal/checkout URL
 DELETE /v1/account                       (signed; full erasure)
 ```
+
+The token determines account and app, so neither appears in the path.
 
 Admin endpoints live on a separate listener and back the management UI: list
 accounts by usage, adjust quotas, mint app pools, freeze or delete accounts
@@ -255,43 +406,48 @@ apps. Everything in this section follows from that, and none of the comfort of
 "a private store for people I know" applies.
 
 *(Design guidance, not legal advice. What the design can do is provide the
-levers any regime expects: no cleartext, no ability to read, no personal data
-at rest, and a working takedown path. One legal review is still required —
+levers any regime expects: no keys, no ability to read, no contact details at
+rest, and a working takedown path. One legal review is still required —
 see [Open questions](#open-questions).)*
 
-## The invariant: no cleartext, ever
+## The cleartext guard
 
-The goal is not cryptographic. It is that **the operator is never in
-possession of readable user content** — no readable text and in particular no
-viewable image. That is far easier to guarantee than "prove this blob is
-properly encrypted", and the server enforces it rather than trusting clients.
+**What we claim**, in these words, wherever the subject comes up:
 
-It is decidable in practice because cleartext isn't random:
+> The official SDK encrypts everything before upload. The operator holds no
+> keys. The server rejects data that is not in krptk format. That check catches
+> mistakes; it does not stop someone who deliberately circumvents it.
 
-- **Positive validation.** A record is accepted only if it *is* a krptk
+What limits the operator's liability is that there are no keys, no public reads,
+and a way to freeze or delete on notice. The guard supports that position by
+catching broken or careless apps early:
+
+- **Format check, a hard gate.** A record is accepted only if it *is* a krptk
   record: magic bytes, format version, algorithm ids, wrapped-key length,
-  chunk-table consistency, body length matching AEAD tag overhead. An
-  allowlist, not a blocklist — a JPEG, PNG, HEIC, PDF, MP4 or UTF-8 string
-  fails at the first byte. Nothing must be *detected*; everything that isn't a
-  krptk record is rejected by default.
-- **Entropy check on the body.** Ciphertext is incompressible and
-  near-uniform. Sampling a few KB and rejecting anything that compresses well
-  or fails chi-square costs microseconds and catches the one remaining case:
-  a valid header fabricated around real content.
+  chunk-table consistency, body length matching AEAD tag overhead. An allowlist,
+  not a blocklist — a JPEG, PNG, HEIC, PDF, MP4 or UTF-8 string fails at the
+  first byte. Failure returns `422`.
+- **Entropy check, for larger records only.** It catches an app that puts
+  unencrypted content behind a valid header. Records below 4 KB are not tested,
+  since the result would mean little. The threshold must be strict enough that
+  valid ciphertext is practically never rejected (target: fewer than one false
+  alarm in 10⁹ records), and a CI test holds it to that with random data. A
+  rejection has its own error code, so the SDK can report it as such.
 - **Every chunk carries its own header**, so chunk #7 of a photo must be a
-  valid krptk chunk in its own right — otherwise the invariant holds for
-  records but not for the bytes on disk.
-- **Opaque key names, enforced.** `photos/2019-ibiza/nude-01.jpg` as a key
-  name puts readable content on disk even if values are encrypted. Names are
-  fixed-length hashes, hashed per path segment so `recent/*` queries, pinning
-  and prefetch still work. What remains visible is shape: record counts,
-  sizes, hierarchy depth, change times — irreducible for any sync server.
+  valid krptk chunk in its own right.
+- **Opaque key ids, enforced.** `photos/2019-ibiza/nude-01.jpg` as a key name
+  would put readable content on disk even if values are encrypted. Key ids are
+  fixed-length keyed hashes; the readable name exists only inside the encrypted
+  meta block. Queries by prefix, pinning and prefetch are resolved on the client.
 - **Format sniffing as a tripwire, not a gate.** Cheap magic-byte matching
   purely so a rejection logs as "an app tried to upload a JPEG" rather than
   "malformed record". That is the signal the admin UI needs.
 
-Enforcement is a per-app flag (`require_encrypted`, **on by default**)
-returning `422`.
+Enforcement is a per-app flag (`require_encrypted`, **on by default**).
+
+**What remains visible to the operator**: record counts, padded sizes, and the
+times of writes and logins. For an app used daily, those times show when someone
+uses it. The transparency note says so.
 
 **The server must also never render what it stores.** Every blob response is
 `Content-Type: application/octet-stream` regardless of what any client
@@ -299,33 +455,30 @@ claimed, plus `Content-Disposition: attachment`, `X-Content-Type-Options:
 nosniff` and a restrictive CSP. The server never stores or echoes a
 client-supplied content type and does **no image processing whatsoever** — no
 thumbnailing, no dimension probing, no conversion, all of which require
-plaintext. With no unauthenticated read path, the service cannot function as
-an image host even if something slipped past validation. App-side, the
+plaintext. With no unauthenticated read path for records, the service cannot
+function as an image host even if something slipped past validation. App-side, the
 matching rule: **thumbnails and previews are content too**, and the SDK's
 adapters treat derived media exactly like source media.
 
-**Continuously verified, not promised.** The scrub job re-validates that every
-stored record still parses as a krptk record and passes the entropy check,
-alongside verifying BLAKE3 checksums. Results go to a Prometheus metric and
-the admin UI, which turns the invariant from a statement of intent into an
-audited property of the running system — the useful thing to be able to
-demonstrate after the fact. A short transparency note in the repo (what is
-stored, what is verified, what the operator can and cannot see) is what you
+**Continuously checked.** The scrub job re-validates that every stored record
+still parses as a krptk record and, where applicable, passes the entropy check,
+alongside verifying BLAKE3 checksums. Results go to a Prometheus metric and the
+admin UI. A short transparency note in the repo (what is stored, what is checked
+and what that check cannot do, what the operator can and cannot see) is what you
 hand to anyone who asks.
 
 ## No personal data in the data plane
 
 By decision, the storage service holds **no name, no email address, no
-contactable identifier of any kind**. An account is a public key, a byte
-count, and timestamps. This is what keeps volume snapshots and offsite copies
+contactable identifier of any kind**. An account is a random id, the public
+keys of its slots, byte counts, and timestamps. This is what keeps volume snapshots and offsite copies
 boring, keeps erasure a row delete, and keeps the transparency note short.
 
 Two consequences to design around rather than discover:
 
 - **There is no channel to users.** Operator-to-user messages ride the API:
   `/v1/account` carries a `notices` list (quota nearly full, app frozen,
-  entitlement lapsed, planned maintenance, "you still haven't confirmed you
-  saved your recovery phrase"), the SDK exposes it, the app shows it on next
+  entitlement lapsed, planned maintenance), the SDK exposes it, the app shows it on next
   open. Unsuitable for anything urgent or for reaching someone who never
   returns — but those are the cases where holding an address wouldn't have
   helped much either.
@@ -404,9 +557,8 @@ operator hosts.**
 ## What remains
 
 - **A determined user can still store illegal material — encrypted.** Then the
-  operator holds ciphertext, which is the position of every E2E service. The
-  invariant means you cannot be found holding a viewable file; it does not mean
-  the bytes are innocent.
+  operator holds ciphertext, which is the position of every E2E service.
+  You hold no key to it; that does not mean the bytes are innocent.
 - **You cannot inspect, and that is the point.** Holding no keys means you
   cannot proactively moderate — and cannot be expected to. What matters is
   that you can still *act*: freeze or purge an account or a record on notice,
@@ -447,7 +599,7 @@ The server stores entitlements. It does not store customers.
 
 ```
 entitlement: (subject, bytes, records, expires_at, source_ref)
-  subject     = userId | appId
+  subject     = accountId | appId
   source_ref  = opaque payment-provider reference — no name, no email, no address
 ```
 
@@ -457,20 +609,24 @@ that data. krptk never sees a card, a name or an address. Its only job is: on
 a provider webhook, set or extend an entitlement; when one lapses, fall back
 to the free tier. A user reaches the provider's hosted portal through
 `POST /v1/account/billing-session`, authorized by a signature from their
-identity key — so even the "manage my subscription" path needs no stored
+device's login key — so even the "manage my subscription" path needs no stored
 identifier.
 
 The boring-snapshot property therefore survives paid accounts: a leaked
 database yields opaque user ids and byte counts, not customers.
 
 **Be honest about what this does and doesn't hide.** A payment is a link
-between a person and a `userId`. It exists — at the provider, not in krptk.
+between a person and an `accountId`. It exists — at the provider, not in krptk.
 The transparency note must say that plainly rather than claiming the operator
 knows nothing about anyone once money changes hands.
 
+**End-user payment is per app**, because accounts are. Someone using three apps
+would have three subscriptions, which is one more reason to prefer app owners as
+the paying party.
+
 **Payment is never authentication and never key recovery.** This is the same
 rule that governed email enrollment, generalized. A paying customer who loses
-their recovery phrase has lost their data and must cancel at the provider;
+every unlock slot has lost their data and must cancel at the provider;
 there is no path from a payment relationship to a decryption key. Any such
 path would be an authentication backdoor with a receipt attached.
 
@@ -523,7 +679,7 @@ demoting email enrollment out of the design entirely.
 
 Layered, cheapest first, and mostly structural:
 
-1. **No public reads.** Nothing can be linked to or served anonymously, so
+1. **No public reads of records.** Nothing can be linked to or served anonymously, so
    "free file host" abuse is impossible rather than forbidden.
 2. **App gating.** The operator registers `appId`s; unknown app or wrong
    origin is rejected. An origin check is not a boundary against non-browser
@@ -533,7 +689,7 @@ Layered, cheapest first, and mostly structural:
    per-app creation rate limits with the app's pool as the hard ceiling, and a
    **small free tier** that grows modestly with age and genuine use. Optional
    developer-signed registration for apps that do have a backend.
-4. **Hard quotas per identity and per app**: bytes, record count, requests/day
+4. **Hard quotas per account and per app**: bytes, record count, requests/day
    (token bucket). Ciphertext size is trivially accountable. `413`/`429` with
    clear errors the SDK surfaces.
 5. **Size and rate caps**: max blob size, max keys per app, bounded request
@@ -602,12 +758,18 @@ admin screen — can wait, because adding it later costs the same.
 
 | Decision | Why it can't be retrofitted |
 |---|---|
-| Wrapped random content keys | Sharing and key rotation are impossible if keys derive from the app key |
+| One account, master key and origin per app | Splitting a shared identity later means new keys and a re-upload for everyone |
+| Random master key with typed, public-key unlock slots | If the phrase *is* the key, it can never be replaced or revoked |
+| Key generation in every wrap and meta block | Without it, a record cannot say which master key it needs, and rotation is impossible |
+| Account id independent of any key | An id derived from a key pins that key forever |
+| Wrapped random content keys | Sharing and key rotation are impossible if content keys derive from a fixed key |
 | Record header: format version + algorithm ids | Without a version byte, nothing else can ever change |
-| Opaque hashed key names, hashed per segment | Names are chosen at write time; changing the scheme renames every record |
-| Chunking layout for large values | Determines whether range reads and the cache adapter are possible at all |
-| Change feed returning key + version + size | The cache adapter's index is built from this; adding fields is fine, changing semantics is not |
-| Tombstones and cursor semantics | Convergence rules can't change under live clients |
+| Key ids: keyed hash of the whole name, stable name key | Names are chosen at write time; changing the scheme renames every record |
+| Client-chosen record version, authenticated | Existing records could not be given one without re-encryption |
+| Length field for padding | Decides whether padding can be introduced at all |
+| Chunking layout and chunk index as nonce | Determines whether range reads and the cache adapter are possible at all |
+| Change feed returning key id + version + size + encrypted meta | The client's index and authenticated deletions are built from this; adding fields is fine, changing semantics is not |
+| Tombstones, store epoch and cursor semantics | Convergence rules can't change under live clients |
 | **Usage metering and its retention** | Byte-hours cannot be reconstructed after the fact; a paid tier needs history that starts before the tier does |
 | **Quota as a computed entitlement** | Hardcoded tiers scatter policy through the code and make every later tier a migration |
 | One volume holding database + blobs | A snapshot-atomicity requirement, not a preference |
@@ -623,15 +785,17 @@ Adapters built before an app needs them are guesses, and the change feed's
 ergonomics only become clear once a second device syncs.
 
 - **Milestone 1 — format frozen, thin vertical slice.** `krptk-format` and
-  `krptk-crypto` complete with test vectors; server with register / auth /
-  KV / CAS, per-app pools, entitlement-computed quota, usage metering, PoW
-  registration, and the cleartext invariant (positive validation, entropy
-  check, opaque key names, no-render response headers); `krptk admin` CLI; SDK
-  with WebCrypto key handling, outbox, and the `localStorage` + `idb-keyval`
+  `krptk-crypto` complete with test vectors, including slots and rotation;
+  server with register / auth / slots / KV / CAS / batch, store epoch, per-app pools, entitlement-computed quota, usage metering, PoW
+  registration, and the cleartext guard (format check, entropy
+  check, opaque key ids, no-render response headers); `krptk admin` CLI; SDK
+  with WebCrypto key handling, `device` and `phrase` slots, outbox, and the `localStorage` + `idb-keyval`
   adapters; Helm chart and scratch image. One of your PWAs runs on it for
-  real.
-- **Milestone 2 — operable and pleasant.** Change feed + SSE, batching and
-  chunking, service-worker background sync, Dexie adapter, recovery-phrase and
+  real, on an origin of its own. Passkey PRF is tested on real iPhones and
+  Android phones, and encryption speed is measured there.
+- **Milestone 2 — operable and pleasant.** Change feed + SSE, chunking,
+  `passkey` slots where the tests allow, device list and removal,
+  service-worker background sync, Dexie adapter, recovery-phrase and
   sync-status UI kit, management UI including the abuse workflow (notice
   intake, freeze, purge, audit) and usage/entitlement screens, `quiesce` and
   scheduled scrub, snapshot/restore runbook, logical backup/restore,
@@ -671,7 +835,7 @@ friend an instance?" question is closed by objective 3: the operator hosts.
 
 1. **Legal review, once, before strangers' data lands.** The users are the
    general public, and the operator intends to take money. The cleartext
-   invariant, the takedown flow, the app operator agreement and the
+   guard, the takedown flow, the app operator agreement and the
    transparency note are the design's answer to exposure, but the specifics
    want a lawyer: Swiss hosting-provider duties, expected retention, what an
    abuse contact must look like, and above all **whether the developer or the
@@ -686,12 +850,12 @@ friend an instance?" question is closed by objective 3: the operator hosts.
 3. **Is app-owner billing enough?** If yes, end-user checkout, consumer terms
    and the second controller relationship never need to exist. This is a
    product decision that removes real complexity if it goes the easy way.
-4. **Key custody UX.** Is a mandatory recovery phrase acceptable, or do some
-   apps need an easier, weaker mode (passphrase-encrypted seed stored
-   server-side)? That reintroduces password UX and weakens zero-knowledge; the
-   recommendation is to keep the phrase and invest in the save-the-phrase
-   flow. Related: is show-once acceptable, or is PIN-protected re-display
-   needed?
+4. **Passkey support and slot removal.** Passkey PRF support still varies between
+   browsers and passkey providers; milestone 1 tests decide how prominently
+   `passkey` slots are offered. Also open: **which slot may remove which other
+   slot**. If any device can remove everything, a stolen unlocked phone can lock
+   its owner out. If removal needs the phrase, someone who lost it cannot
+   replace it.
 5. **Which adapters first**, and does any app need the cache adapter early?
    Depends on what your existing PWAs actually use — worth listing them before
    milestone 1. The format supports the cache adapter either way.

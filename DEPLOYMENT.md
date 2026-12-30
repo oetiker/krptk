@@ -73,7 +73,7 @@ Consequences worth planning for rather than discovering:
 
 - WAL mode with `synchronous=FULL`.
 - BLAKE3 checksums verified on read and by the scheduled scrub, which also
-  re-validates the [cleartext invariant](DESIGN.md#the-invariant-no-cleartext-ever).
+  re-validates the [record format](DESIGN.md#the-cleartext-guard).
 - A `quiesce` command so the volume can be snapshotted cleanly.
 - `krptk backup` / `restore` for portable logical archives.
 
@@ -137,8 +137,20 @@ reimplements none of it.
 
 **Restore drill**, documented and rehearsed, because an untested backup isn't a
 backup: scale the StatefulSet to 0 → create a PVC from the `VolumeSnapshot` →
-point the StatefulSet at it → scale to 1 → run `krptk scrub` before letting
-clients back in. The chart includes this as a runbook.
+point the StatefulSet at it → scale to 1 with the public Ingress still closed →
+run `krptk scrub` → run `krptk admin new-epoch` → let clients back in. The chart
+includes this as a runbook.
+
+**`new-epoch` is mandatory after every restore from a snapshot.** The restored
+server is older than its clients and cannot notice that by itself. The new
+[store epoch](DESIGN.md#freshness-and-restores) makes every client compare its
+data and upload what the restore lost. Without it, clients silently miss changes.
+`krptk restore` does it automatically; a volume snapshot cannot. Expect a load
+peak afterwards, because all clients run a full comparison: they spread it over
+a random delay, and the rate limits must allow for it. Changes made since the
+snapshot come back only from devices that still have them. Slots and devices
+removed since the snapshot are active again until a linked device repeats the
+removal, so clients re-send the newest keyring they know.
 
 **Bonus from RBD**: cloning a snapshot into a throwaway volume is cheap, so
 schema migrations and version upgrades can be **rehearsed against a clone of
@@ -156,11 +168,12 @@ deployment stays "one binary, one config file".
 
 - **Dashboard**: total storage, account count, requests/day, top accounts by
   usage, quota pressure, backup and scrub status.
-- **Accounts**: search by user id, per-app usage breakdown (sizes and
+- **Accounts**: search by account id, per-app usage breakdown (sizes and
   timestamps only), quota overrides, freeze / unfreeze, delete with
   confirmation. With anonymous users there is nothing else to search by — no
   names, no emails, by design.
-- **Apps**: register `appId`s, their developer contact, CORS origins, and
+- **Apps**: register `appId`s, their developer contact, their origins (each
+  origin belongs to one app only; also used for CORS), and
   **pools** (total bytes, account count, creation rate) with live consumption
   against each — plus the per-app kill switch (freeze registrations, freeze
   writes, freeze everything).
@@ -177,7 +190,7 @@ deployment stays "one binary, one config file".
 - **Abuse handling**: notice intake, per-account and per-record freeze and
   purge, and the resulting audit entries. First-class screens, not an
   afterthought — this is the operator-facing half of the liability story.
-- **Invariant health**: cleartext-rejection counts by category, last clean
+- **Guard health**: cleartext-rejection counts by category, last clean
   scrub, snapshot age — the numbers backing the transparency note.
 - **Audit log**: every admin action, who/when/what, append-only.
 
@@ -230,7 +243,7 @@ handle = HMAC-SHA256(serverPepper, normalize(email) ‖ appId)
 Two rules would be non-negotiable if it were ever built, and they generalize to
 payment: **email is never authentication** (access comes from the keypair,
 always — an email login would let the server impersonate users) and **email is
-never key recovery** (the recovery phrase is the only path; users will assume
+never key recovery** (unlock slots are the only path; users will assume
 otherwise the moment they see an email field, so the UI must say so plainly or
 enrollment actively worsens data loss by making people feel safe).
 

@@ -75,9 +75,9 @@ screen needs there and the app paints instantly; everything else lives in L2.
 
 **Behavior:**
 
-- **Local index, not local data.** The `?since=` change feed returns keys,
-  versions and sizes without values, so the client maintains a complete local
-  *index* of what exists while holding a fraction of the bytes. Listing,
+- **Local index, not local data.** The `?since=` change feed returns key ids,
+  versions, sizes and the encrypted names, but no values. The client decrypts the
+  names and maintains a complete local *index* of what exists while holding a fraction of the bytes. Listing,
   searching by key, and showing a file browser all work offline over a dataset
   far larger than the device.
 - **Write-through, never write-back.** Writes go to cache *and* outbox
@@ -86,7 +86,8 @@ screen needs there and the app paints instantly; everything else lives in L2.
   never a candidate, so no local eviction can lose data. Otherwise LRU against
   the byte budget, sized against `navigator.storage.estimate()`.
 - **Pinning and prefetch.** Apps pin what must be offline-available and can
-  prefetch by prefix; the change feed's ordering makes "what did my other
+  prefetch by prefix. Prefixes such as `recent/*` are resolved against the local
+  index, since the server sees neither names nor folders; the change feed's ordering makes "what did my other
   device just touch" a useful prefetch signal.
 - **Remote changes invalidate rather than download.** A `remote` event for an
   uncached key just updates the index — no traffic for data nobody asked for.
@@ -104,23 +105,36 @@ small stores keep the simple fully-replicated behavior.
 
 - **Outbox**: local writes mark records dirty in krptk's own IndexedDB store.
   The engine drains the outbox with CAS writes, retrying with backoff; nothing
-  is lost to a failed request or a closed tab.
+  is lost to a failed request or a closed tab. It assigns each write the next
+  record `version`.
 - **Inbox**: SSE (tab open) or a `?since=` cursor poll delivers remote changes;
   they are decrypted, written into the local store, and surfaced via the
-  `remote` event so the UI re-renders.
-- **Conflicts**: last-write-wins per record by default; a per-store `merge`
+  `remote` event so the UI re-renders. The engine remembers the highest version
+  seen per record, never applies a lower one, and only accepts deletions that
+  verify.
+- **Refused cursors**: on `epoch-changed` (server restored from a backup) or
+  `cursor-expired` (device offline too long) the engine compares everything and
+  then re-uploads or deletes as laid down in
+  [Freshness and restores](DESIGN.md#freshness-and-restores). Both paths need
+  tests with several devices, because mixing them up loses data.
+- **Conflicts**: last-write-wins per record by default, with the losing version
+  kept locally for a while and reported to the app; a per-store `merge`
   hook for app-specific resolution; drop in a Yjs/Automerge document as the
   record value for conflict-free merging.
-- **Batching**: many small records coalesce into one encrypted batch blob,
-  which keeps request counts, per-record overhead and quota consumption sane —
-  and matters more than it looks, since per-call WebCrypto overhead dominates
-  for tiny records.
+- **Batching**: many small writes travel in one `POST /batch` request. Each record
+  stays separately encrypted, versioned and conflict-checked, and gets its own
+  result, so edits to different records never overwrite each other. The price is
+  the wrapped key, tag, header and encrypted name per record.
+- **Padding**: values and names are padded to fixed steps before encryption, to
+  blur the sizes the server sees. The steps are an SDK setting.
 - **Status model** exposed for UI: `synced | pending | offline | conflict |
-  quota-exceeded | read-only | partial | not-linked`, plus any operator
+  quota-exceeded | read-only | partial | not-linked | not-recoverable`, plus any operator
   `notices` from `/v1/account` — the only channel to users, since the server
-  stores no addresses. `read-only` covers a lapsed paid entitlement. Ships with
-  a small sync-status indicator and the recovery-phrase onboarding flow, since
-  every app needs both.
+  stores no addresses. `read-only` covers a lapsed paid entitlement;
+  `not-recoverable` means the account has only a `device` slot so far. Ships with
+  a small sync-status indicator, the flow for adding a passkey or saving a phrase
+  (offered once there is data worth keeping, not on first start), and a list of
+  linked devices with a way to remove them, since every app needs all three.
 - **Explicit allowlist, never "sync everything"**: apps name the prefixes,
   stores and tables to replicate, so caches and derived data don't burn user
   quota.
@@ -136,8 +150,9 @@ Sync belongs in the service worker, so it happens without a focused tab:
 - A tab-side channel keeps open pages in step with what the worker did.
 
 This is where non-extractable `CryptoKey`s pay off: the worker reads key
-*handles* from IndexedDB and encrypts with them, while the raw seed is
-available to nothing at all.
+*handles* from IndexedDB and encrypts with them, without raw key bytes being
+stored anywhere. `localStorage` does not exist in a worker, so changes for that
+adapter are applied by the next open tab.
 
 The SDK also calls `navigator.storage.persist()` — the local half of a
 local-first store shouldn't be evicted under browser storage pressure.
