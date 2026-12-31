@@ -1,6 +1,6 @@
 # krptk — encrypted per-user storage for PWAs
 
-*Design draft, 2026-12-30*
+*Design draft, 2027-01-01*
 
 krptk gives a PWA a place to keep per-user data that survives the browser —
 cleared site data, a new device, a lost phone — without the app growing a
@@ -198,6 +198,30 @@ fresh ephemeral key and `wrapPub`, then HKDF bound to the `slotId`.
   recognize, then rotate. Whoever used the phrase may have read everything up to
   that point. Removing it at once takes another recovery slot, which is why the
   SDK recommends having both a passkey and a phrase.
+
+### Passkeys first, phrase as backup
+
+A passkey is the slot the SDK offers first, because it needs no typing and
+nothing to write down. The phrase is offered as an additional backup, and as the
+only recovery slot where a passkey gives no key.
+
+First tests with the [test page](https://github.com/oetiker/krptk-passkey-test)
+around New Year 2027, each comparing a code derived from the PRF output:
+
+| Test | Result |
+|---|---|
+| Firefox 162 on macOS: create, then unlock | same key, already available on creation |
+| Same passkey on an iPhone, synced | same key |
+| Android, and an Apple passkey used on Android through the QR code | **not tested yet** |
+
+This is a small sample: one person's Apple devices and account. Android, older
+systems, other password managers and security keys may behave differently, so the
+SDK **must check that a key was actually returned** before it reports a passkey as a
+recovery slot. If creation returns none, it asks for one unlock and checks again.
+
+The passkey provider becomes part of the security: whoever takes over the Apple or
+Google account *and* gets at the passkeys synced in it can open the krptk data. The
+transparency note says so. Users who do not want that can use the phrase alone.
 
 ### Who may remove what
 
@@ -906,19 +930,18 @@ ergonomics only become clear once a second device syncs.
   and devices, the two-device limit with parking and replacement, PoW
   registration, and the cleartext guard (format check, entropy check, opaque
   key ids, no-render response headers); `krptk admin` CLI; SDK with WebCrypto
-  key handling, `device` and `phrase` slots with the removal rules and waiting
-  periods, outbox, and the `localStorage` + `idb-keyval` adapters; Helm chart
-  and scratch image. One of your PWAs runs on it for real, on an origin of its
-  own. Passkey PRF is tested on real iPhones and Android phones, and
-  encryption speed is measured there. Licence files are in place.
-- **Milestone 2 — operable and pleasant.** Change feed + SSE, chunking,
-  `passkey` slots where the tests allow, device list and removal,
-  service-worker background sync, Dexie adapter, recovery-phrase and
-  sync-status UI kit, management UI including the abuse workflow (notice
-  intake, freeze, purge, audit) and usage/entitlement screens, `quiesce` and
-  scheduled scrub, snapshot/restore runbook, logical backup/restore,
-  transparency note, service terms. Self-service sign-up for builders with
-  origin check, and the AI integration guide.
+  key handling, `device`, `passkey` and `phrase` slots with the removal rules
+  and waiting periods, outbox, and the `localStorage` + `idb-keyval` adapters;
+  Helm chart and scratch image. One of your PWAs runs on it for real, on an
+  origin of its own. Encryption speed is measured on real phones. Licence
+  files are in place.
+- **Milestone 2 — operable and pleasant.** Change feed + SSE, chunking, device
+  list and removal, service-worker background sync, Dexie adapter,
+  recovery-phrase and sync-status UI kit, management UI including the abuse
+  workflow (notice intake, freeze, purge, audit) and usage/entitlement
+  screens, `quiesce` and scheduled scrub, snapshot/restore runbook, logical
+  backup/restore, transparency note, service terms. Self-service sign-up for
+  builders with origin check, and the AI integration guide.
 - **Milestone 3 — billing, and what the format anticipates.** Payment provider
   integration (checkout, webhooks, entitlements, billing portal sessions,
   lapse behavior) for builder plans and user upgrades, app operator
@@ -969,9 +992,11 @@ others do the same.
 3. **One upgrade for all apps?** Per-app upgrades are simple and keep accounts
    unlinkable, but someone using five krptk apps would pay five times. Anonymous
    vouchers could solve that; are they worth the effort?
-4. **Passkey support.** Passkey PRF support still varies between
-   browsers and passkey providers; milestone 1 tests decide how prominently
-   `passkey` slots are offered.
+4. **Passkey coverage.** The [first tests](#passkeys-first-phrase-as-backup)
+   succeeded on Apple devices. Still untested: **Android**, moving between Apple and
+   Android, Windows, older phones, other password managers, and apps installed to
+   the home screen. If Android fails, the phrase comes first there. The format is
+   the same either way.
 5. **Which adapters first**, and does any app need the cache adapter early?
    Depends on what your existing PWAs actually use — worth listing them before
    milestone 1. The format supports the cache adapter either way.
